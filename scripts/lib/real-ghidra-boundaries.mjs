@@ -1,4 +1,6 @@
+import { sha256File } from "./verifier-file-sha256.mjs";
 import { canonicalOutputSchema } from "./canonical-output-schema.mjs";
+import { completeEvidenceCliArguments } from "./complete-evidence.mjs";
 import {
   requireMcpToolError,
   mcpTextValue,
@@ -6,7 +8,7 @@ import {
 } from "./mcp-verifier-results.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { access, readFile, readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -26,6 +28,24 @@ import { verifyGhidraInstructionFlow } from "./real-ghidra-instruction-flow.mjs"
 import { verifyGhidraSearchFacts } from "./real-ghidra-search-facts.mjs";
 
 /** Probe real Ghidra location, annotation and error contracts through public adapters. */
+/**
+ * Readback of an edit that changed the name and comments only: those fields
+ * match the request, and the untouched prototype is not caller-authored.
+ */
+export function assertNameAndCommentReadback(annotations, address, changes) {
+  const { signature, signature_source, calling_convention, ...edited } =
+    annotations;
+  assert.deepEqual(edited, {
+    address,
+    name: changes.name,
+    comment: changes.comment,
+    inline_comment: changes.inline_comment,
+  });
+  assert.ok(signature.includes(`${changes.name}(`));
+  assert.notEqual(signature_source, "user_defined");
+  assert.equal(typeof calling_convention, "string");
+}
+
 export async function verifyGhidraBoundaries(
   client,
   { target, procedure, entrypoint, env },
@@ -114,13 +134,16 @@ export async function verifyGhidraBoundaries(
       process.execPath,
       [
         entrypoint,
-        command,
-        target.path,
-        value,
-        "--provider",
-        "ghidra",
-        "--json",
-        ...flags,
+        // Compare complete Evidence, not a result-budget summary.
+        ...(await completeEvidenceCliArguments([
+          command,
+          target.path,
+          value,
+          "--provider",
+          "ghidra",
+          "--json",
+          ...flags,
+        ])),
       ],
       { env, timeout: 240000, maxBuffer: 72 * 1024 * 1024 },
     );
@@ -563,12 +586,7 @@ export async function verifyGhidraBoundaries(
     inline_comment: "Inline\n註記",
   };
   const updated = await call("annotate_native_function", changes);
-  assert.deepEqual(updated.annotations, {
-    address,
-    name: changes.name,
-    comment: changes.comment,
-    inline_comment: changes.inline_comment,
-  });
+  assertNameAndCommentReadback(updated.annotations, address, changes);
   const traceAfter = await evidence("trace_native_values", traceInput);
   const sourceAfter = traceAfter.normalized_result.procedures[0].evidence_id;
   assert.notEqual(sourceBefore, sourceAfter);
@@ -775,12 +793,7 @@ export async function verifyGhidraBoundaries(
     await call("read_bytes", { address, length: baseline.length }),
     bytes,
   );
-  assert.equal(
-    createHash("sha256")
-      .update(await readFile(target.path))
-      .digest("hex"),
-    target.sha256,
-  );
+  assert.equal(await sha256File(target.path), target.sha256);
   const cliUpdated = await cli("annotate-native-function", name, [
     "--name",
     changes.name,
@@ -885,12 +898,7 @@ export async function verifyGhidraBoundaries(
       .comments,
     original.comments,
   );
-  assert.equal(
-    createHash("sha256")
-      .update(await readFile(target.path))
-      .digest("hex"),
-    target.sha256,
-  );
+  assert.equal(await sha256File(target.path), target.sha256);
   await verifyStartupCancellation(client, call, target, env, options);
   return {
     mocked: false,
