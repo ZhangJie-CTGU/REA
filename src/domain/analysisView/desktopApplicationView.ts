@@ -1,3 +1,4 @@
+import { viewParentIdentity } from "./viewParentIdentity.js";
 import { z } from "zod";
 import {
   desktopApplicationSchema,
@@ -28,7 +29,6 @@ import {
 } from "./analysisViewShape.js";
 import { filterSet, pickFields, selectViewRows } from "./selectViewRows.js";
 import { ok } from "../result.js";
-import { evidenceFileTarget } from "../evidence.js";
 
 // Bound diagnostic context independently of the retained report size. Previews
 // are display values; stable file IDs select the original paths and all issues.
@@ -147,6 +147,7 @@ export const desktopSummarySchema = z.strictObject({
   deferred_probes: z.array(desktopDeferredProbeSchema),
 });
 
+type DesktopSummary = z.output<typeof desktopSummarySchema>;
 type DesktopCollection = z.infer<typeof desktopViewRequestSchema>["collection"];
 type DesktopViewRow = DesktopApplication[DesktopCollection][number];
 
@@ -168,19 +169,19 @@ export const projectDesktopApplicationView = (
   const parsed = readDesktopApplication(parent);
   if (!parsed.ok) return parsed;
   const report = parsed.value;
-  const subject = evidenceFileTarget(parent);
-  if (
-    subject === undefined ||
-    subject.format !== "directory" ||
-    subject.sha256 !== report.root.snapshot_sha256
-  )
+  const target = parent.subject?.identity;
+  const unobserved =
+    target?.kind === "unknown" && target.reason === "not-observed";
+  const legacySnapshot =
+    (target?.kind === "directory" ||
+      (target?.kind === "file" && target.format === "directory")) &&
+    target.sha256 === report.root.snapshot_sha256;
+  if (!unobserved && !legacySnapshot)
     return invalidAnalysisViewSubject(
       "Parent must identify the same examined directory snapshot.",
     );
   const shared = {
-    parent_evidence_id: parent.evidenceId,
-    parent_operation: "inspect_desktop_application" as const,
-    parent_digest: parent.evidenceId.slice(3),
+    ...viewParentIdentity(parent, "inspect_desktop_application"),
     artifact: { path: report.root.path, sha256: report.root.snapshot_sha256 },
     limitations: [...new Set([...parent.limitations, ...report.limitations])],
     unknowns: [
@@ -194,7 +195,7 @@ export const projectDesktopApplicationView = (
   };
   if (view.kind === "summary") {
     const byId = new Map<string, string>();
-    const probeIssues: z.infer<typeof desktopSummarySchema>["probe_issues"] = {
+    const probeIssues: DesktopSummary["probe_issues"] = {
       file_count: 0,
       issue_count: 0,
       preview: [],
@@ -233,14 +234,8 @@ export const projectDesktopApplicationView = (
           .map((id) => byId.get(id) ?? id),
       };
     };
-    const groups = new Map<
-      string,
-      {
-        operation: DesktopApplication["next_probes"][number]["operation"];
-        count: number;
-        example: DesktopApplication["next_probes"][number];
-      }
-    >();
+    type ProbeGroup = DesktopSummary["next_probe_groups"][number];
+    const groups = new Map<ProbeGroup["operation"], ProbeGroup>();
     for (const probe of report.next_probes) {
       const group = groups.get(probe.operation);
       if (group === undefined)
